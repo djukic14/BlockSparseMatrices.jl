@@ -1,5 +1,5 @@
 """
-    struct SymmetricBlockMatrix{T,D,P,M,S} <: AbstractBlockMatrix{T}
+    struct SymmetricBlockMatrix{T,D,P,M,S,DI,R,C} <: AbstractBlockMatrix{T}
 
 A concrete implementation of a symmetric block matrix, which is a block matrix where the
 off-diagonal blocks are shared between the upper and lower triangular parts.
@@ -12,14 +12,16 @@ The diagonal blocks are symmetric as well.
   - `P`: The integer type used for indexing.
   - `M`: The type of the off-diagonal matrix blocks.
   - `S`: The type of the scheduler.
+  - `DI`, `R`, `C`: The diagonal, row, and column index container types.
 
 # Fields
 
   - `diagonals`: A vector of diagonal matrix blocks.
-  - `diagonalindices`: A vector where each element is a vector of indices for the corresponding diagonal block.
+  - `diagonalindices`: An indexable collection of index sets for the diagonal blocks.
   - `offdiagonals`: A vector of off-diagonal matrix blocks.
-  - `rowindices`: A vector where each element is a vector of row indices for the corresponding off-diagonal block.
-  - `colindices`: A vector where each element is a vector of column indices for the corresponding off-diagonal block.
+  - `rowindices`, `colindices`: Indexable collections of index sets for the off-diagonal blocks.
+    Index containers are retained without copying and may resolve shared index sets lazily.
+    Their indexing must be safe for concurrent reads and remain unchanged while the matrix is used.
   - `size`: A tuple representing the size of the symmetric block matrix.
   - `diagonalcolors`: A vector of colors for the diagonal blocks, where each color is a vector
     of block indices that can be processed in parallel without race conditions.
@@ -30,17 +32,26 @@ The diagonal blocks are symmetric as well.
     race conditions.
   - `scheduler`: A scheduler that manages the parallel computation of matrix-vector products.
 """
-struct SymmetricBlockMatrix{T,D,P,M,S} <: AbstractBlockMatrix{T}
+struct SymmetricBlockMatrix{T,D,P,M,S,DI,R,C} <: AbstractBlockMatrix{T}
     diagonals::Vector{D}
-    diagonalindices::Vector{Vector{P}}
+    diagonalindices::DI
     offdiagonals::Vector{M}
-    rowindices::Vector{Vector{P}}
-    colindices::Vector{Vector{P}}
+    rowindices::R
+    colindices::C
     size::Tuple{Int,Int}
     diagonalcolors::Vector{Vector{Int}}
     offdiagonalcolors::Vector{Vector{Int}}
     transposeoffdiagonalcolors::Vector{Vector{Int}}
     scheduler::S
+end
+
+# Preserve the constructor with the original five explicit type parameters.
+function SymmetricBlockMatrix{T,D,P,M,S}(
+    diagonals, diagonalindices::DI, offdiagonals, rowindices::R, colindices::C, args...
+) where {T,D,P,M,S,DI,R,C}
+    return SymmetricBlockMatrix{T,D,P,M,S,DI,R,C}(
+        diagonals, diagonalindices, offdiagonals, rowindices, colindices, args...
+    )
 end
 
 """
@@ -57,13 +68,17 @@ end
 
 Constructs a new `SymmetricBlockMatrix` instance from the given diagonal and off-diagonal blocks with their indices.
 
+Either block collection may be empty. For a fully empty matrix with untyped block
+collections, use `SymmetricBlockMatrix{T}(..., size)` to supply the element type.
+`SerialScheduler()` skips conflict graphs and coloring.
+
 # Arguments
 
   - `diagonals`: A vector of diagonal matrix blocks.
-  - `diagonalindices`: A vector where each element is a vector of indices for the corresponding diagonal block.
+  - `diagonalindices`: An indexable collection of index sets for the diagonal blocks.
   - `offdiagonals`: A vector of off-diagonal matrix blocks.
-  - `rowindices`: A vector where each element is a vector of row indices for the corresponding off-diagonal block.
-  - `colindices`: A vector where each element is a vector of column indices for the corresponding off-diagonal block.
+  - `rowindices`, `colindices`: Indexable collections of integer index sets, retained without copying.
+    Ordinary vectors, ranges, and views can be returned for each block.
   - `size`: A tuple representing the size of the symmetric block matrix.
   - `coloringalgorithm`: The algorithm from `GraphsColoring.jl` used to color blocks for
     parallel computation. Defaults to `WorkstreamDSATUR`.
@@ -194,17 +209,6 @@ function SymmetricBlockMatrix{T}(
         Int
     end
     P <: Integer || throw(ArgumentError("Block indices must have an integer element type"))
-
-    # Only convert index arrays if they do not already have the expected type.
-    if !(diagonalindices isa Vector{Vector{P}})
-        diagonalindices = Vector{Vector{P}}(diagonalindices)
-    end
-    if !(rowindices isa Vector{Vector{P}})
-        rowindices = Vector{Vector{P}}(rowindices)
-    end
-    if !(colindices isa Vector{Vector{P}})
-        colindices = Vector{Vector{P}}(colindices)
-    end
 
     # no coloring needed for single-threaded execution
     diagonalcolors = _symmetricblockcolors(
@@ -453,7 +457,7 @@ function rowindices(
     Z<:Union{BlockSparseMatrix,SymmetricBlockMatrix},
     M<:Union{LinearMaps.AdjointMap{<:Any,Z},LinearMaps.TransposeMap{<:Any,Z}},
 }
-    return A.lmap.colindices[blockid]
+    return colindices(A.lmap, blockid)
 end
 
 function colindices(A::Union{BlockSparseMatrix,SymmetricBlockMatrix}, blockid)
@@ -466,7 +470,7 @@ function colindices(
     Z<:Union{BlockSparseMatrix,SymmetricBlockMatrix},
     M<:Union{LinearMaps.AdjointMap{<:Any,Z},LinearMaps.TransposeMap{<:Any,Z}},
 }
-    return A.lmap.rowindices[blockid]
+    return rowindices(A.lmap, blockid)
 end
 
 function SparseArrays.nnz(
@@ -494,7 +498,12 @@ function LinearMaps._unsafe_mul!(
     Z<:SymmetricBlockMatrix,
     M<:Union{Z,LinearMaps.AdjointMap{<:Any,Z},LinearMaps.TransposeMap{<:Any,Z}},
 }
-    y .*= β
+    if iszero(β)
+        fill!(y, zero(eltype(y)))
+    elseif !isone(β)
+        y .*= β
+    end
+    iszero(α) && return y
 
     for color in offdiagonalcolors(A)
         @tasks for blockid in color

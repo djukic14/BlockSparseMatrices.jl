@@ -159,6 +159,7 @@ end
         col_indices,
         (2, 2);
         scheduler=SerialScheduler(),
+        coloringalgorithm=nothing,
     )
     @test serial_matrix.diagonalcolors == [[1]]
     @test serial_matrix.offdiagonalcolors == [[1]]

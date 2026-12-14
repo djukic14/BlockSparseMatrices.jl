@@ -2,6 +2,7 @@ using Test, TestItems, TestItemRunner
 
 @testitem "BlockSparseMatrices" begin
     include("test_blockmatrix.jl")
+    include("test_indexcontainers.jl")
     include("test_symmetricblockmatrix.jl")
     include("test_vbcrs.jl")
 end
