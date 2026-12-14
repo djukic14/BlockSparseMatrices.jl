@@ -9,7 +9,8 @@ The diagonal blocks are symmetric as well.
 
   - `T`: The element type of the matrix.
   - `D`: The type of the diagonal matrix blocks.
-  - `P`: The integer type used for indexing.
+  - `P`: The integer type used for indexing. The integer types of all index containers
+    must promote to it; the convenience constructors use their promotion.
   - `M`: The type of the off-diagonal matrix blocks.
   - `S`: The type of the scheduler.
   - `DI`, `R`, `C`: The diagonal, row, and column index container types.
@@ -17,9 +18,9 @@ The diagonal blocks are symmetric as well.
 # Fields
 
   - `diagonals`: A vector of diagonal matrix blocks.
-  - `diagonalindices`: An indexable collection of index sets for the diagonal blocks.
+  - `diagonalindices`: An `AbstractVector` of index sets for the diagonal blocks.
   - `offdiagonals`: A vector of off-diagonal matrix blocks.
-  - `rowindices`, `colindices`: Indexable collections of index sets for the off-diagonal blocks.
+  - `rowindices`, `colindices`: `AbstractVector`s of index sets for the off-diagonal blocks.
     Index containers are retained without copying and may resolve shared index sets lazily.
     Their indexing must be safe for concurrent reads and remain unchanged while the matrix is used.
   - `size`: A tuple representing the size of the symmetric block matrix.
@@ -45,12 +46,75 @@ struct SymmetricBlockMatrix{T,D,P,M,S,DI,R,C} <: AbstractBlockMatrix{T}
     scheduler::S
 end
 
+# Both public constructors validate their input through this function. The struct's
+# default constructor `SymmetricBlockMatrix{T,D,P,M,S,DI,R,C}(...)` is internal and does
+# not. Each index set is used for both rows and columns (off-diagonal blocks also act
+# transposed), so the matrix must be square and every index must lie within its size.
+function _validatesymmetric(
+    ::Type{P},
+    diagonals,
+    diagonalindices,
+    offdiagonals,
+    rowindices,
+    colindices,
+    (rows, cols);
+    checkbounds::Bool=true,
+) where {P}
+    rows == cols || throw(
+        ArgumentError("A SymmetricBlockMatrix must be square, got size ($rows, $cols)")
+    )
+    _checkindextype(P, diagonalindices, rowindices, colindices)
+    _checkcount(diagonals, diagonalindices)
+    _checkcount(offdiagonals, rowindices, colindices)
+    if checkbounds
+        for indices in (diagonalindices, rowindices, colindices)
+            _checkindices(indices, rows)
+        end
+    end
+    return nothing
+end
+
 # Preserve the constructor with the original five explicit type parameters.
+# Index containers whose integer type does not fit into `P` are converted to `P`.
 function SymmetricBlockMatrix{T,D,P,M,S}(
-    diagonals, diagonalindices::DI, offdiagonals, rowindices::R, colindices::C, args...
-) where {T,D,P,M,S,DI,R,C}
-    return SymmetricBlockMatrix{T,D,P,M,S,DI,R,C}(
-        diagonals, diagonalindices, offdiagonals, rowindices, colindices, args...
+    diagonals,
+    diagonalindices,
+    offdiagonals,
+    rowindices,
+    colindices,
+    size,
+    diagonalcolors,
+    offdiagonalcolors,
+    transposeoffdiagonalcolors,
+    scheduler;
+    checkbounds::Bool=true,
+) where {T,D,P,M,S}
+    diagonalindices = _indexsets(diagonalindices, P)
+    rowindices = _indexsets(rowindices, P)
+    colindices = _indexsets(colindices, P)
+    _validatesymmetric(
+        P,
+        diagonals,
+        diagonalindices,
+        offdiagonals,
+        rowindices,
+        colindices,
+        size;
+        checkbounds,
+    )
+    return SymmetricBlockMatrix{
+        T,D,P,M,S,typeof(diagonalindices),typeof(rowindices),typeof(colindices)
+    }(
+        diagonals,
+        diagonalindices,
+        offdiagonals,
+        rowindices,
+        colindices,
+        size,
+        diagonalcolors,
+        offdiagonalcolors,
+        transposeoffdiagonalcolors,
+        scheduler,
     )
 end
 
@@ -64,6 +128,7 @@ end
         size::Tuple{Int,Int};
         coloringalgorithm=coloringalgorithm,
         scheduler=SerialScheduler(),
+        checkbounds=true,
     )
 
 Constructs a new `SymmetricBlockMatrix` instance from the given diagonal and off-diagonal blocks with their indices.
@@ -75,14 +140,18 @@ collections, use `SymmetricBlockMatrix{T}(..., size)` to supply the element type
 # Arguments
 
   - `diagonals`: A vector of diagonal matrix blocks.
-  - `diagonalindices`: An indexable collection of index sets for the diagonal blocks.
+  - `diagonalindices`: An `AbstractVector` of index sets for the diagonal blocks.
   - `offdiagonals`: A vector of off-diagonal matrix blocks.
-  - `rowindices`, `colindices`: Indexable collections of integer index sets, retained without copying.
-    Ordinary vectors, ranges, and views can be returned for each block.
+  - `rowindices`, `colindices`: `AbstractVector`s of integer index sets. They are retained
+    without copying when their element type is a concrete integer vector type (ordinary
+    vectors, ranges, and views); otherwise they are converted to `Vector{Vector{P}}`.
+    The matrix must be square and every index must lie within its size.
   - `size`: A tuple representing the size of the symmetric block matrix.
   - `coloringalgorithm`: The algorithm from `GraphsColoring.jl` used to color blocks for
     parallel computation. Defaults to `WorkstreamDSATUR`.
   - `scheduler`: The scheduler used to manage parallel computation. Defaults to `SerialScheduler()`.
+  - `checkbounds`: Check index bounds during construction (default `true`). Set to `false`
+    only for indices already known to lie within `size`; all other validation remains enabled.
 
 # Returns
 
@@ -97,6 +166,7 @@ function SymmetricBlockMatrix(
     size::Tuple{Int,Int};
     coloringalgorithm=coloringalgorithm,
     scheduler=SerialScheduler(),
+    checkbounds::Bool=true,
 )
     return SymmetricBlockMatrix(
         diagonals,
@@ -108,6 +178,7 @@ function SymmetricBlockMatrix(
         size[2];
         coloringalgorithm=coloringalgorithm,
         scheduler=scheduler,
+        checkbounds=checkbounds,
     )
 end
 
@@ -121,6 +192,7 @@ function SymmetricBlockMatrix(
     cols::Int;
     scheduler=SerialScheduler(),
     coloringalgorithm=coloringalgorithm,
+    checkbounds::Bool=true,
 ) where {D,M}
     T = if !isempty(diagonals)
         eltype(D)
@@ -147,6 +219,7 @@ function SymmetricBlockMatrix(
         cols;
         scheduler=scheduler,
         coloringalgorithm=coloringalgorithm,
+        checkbounds=checkbounds,
     )
 end
 
@@ -169,6 +242,7 @@ function SymmetricBlockMatrix{T}(
     size::Tuple{Int,Int};
     scheduler=SerialScheduler(),
     coloringalgorithm=coloringalgorithm,
+    checkbounds::Bool=true,
 ) where {T}
     return SymmetricBlockMatrix{T}(
         diagonals,
@@ -180,6 +254,7 @@ function SymmetricBlockMatrix{T}(
         size[2];
         scheduler=scheduler,
         coloringalgorithm=coloringalgorithm,
+        checkbounds=checkbounds,
     )
 end
 
@@ -193,22 +268,22 @@ function SymmetricBlockMatrix{T}(
     cols::Int;
     scheduler=SerialScheduler(),
     coloringalgorithm=coloringalgorithm,
+    checkbounds::Bool=true,
 ) where {T,D,M}
-    length(diagonals) == length(diagonalindices) ||
-        throw(ArgumentError("Number of diagonal blocks and index lists must match"))
-    length(offdiagonals) == length(rowindices) == length(colindices) ||
-        throw(ArgumentError("Number of off-diagonal blocks and index lists must match"))
-
-    P = if !isempty(rowindices)
-        eltype(eltype(rowindices))
-    elseif !isempty(colindices)
-        eltype(eltype(colindices))
-    elseif !isempty(diagonalindices)
-        eltype(eltype(diagonalindices))
-    else
-        Int
-    end
-    P <: Integer || throw(ArgumentError("Block indices must have an integer element type"))
+    diagonalindices = _indexsets(diagonalindices)
+    rowindices = _indexsets(rowindices)
+    colindices = _indexsets(colindices)
+    P = _indextype(diagonalindices, rowindices, colindices)
+    _validatesymmetric(
+        P,
+        diagonals,
+        diagonalindices,
+        offdiagonals,
+        rowindices,
+        colindices,
+        (rows, cols);
+        checkbounds,
+    )
 
     # no coloring needed for single-threaded execution
     diagonalcolors = _symmetricblockcolors(
@@ -220,7 +295,16 @@ function SymmetricBlockMatrix{T}(
     transposeoffdiagonalcolors = _symmetricblockcolors(
         offdiagonals, colindices, scheduler, coloringalgorithm
     )
-    return SymmetricBlockMatrix{T,D,P,M,typeof(scheduler)}(
+    return SymmetricBlockMatrix{
+        T,
+        D,
+        P,
+        M,
+        typeof(scheduler),
+        typeof(diagonalindices),
+        typeof(rowindices),
+        typeof(colindices),
+    }(
         diagonals,
         diagonalindices,
         offdiagonals,
