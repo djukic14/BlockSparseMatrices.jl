@@ -1,5 +1,5 @@
 """
-    struct BlockSparseMatrix{T,M,P,S} <: AbstractBlockMatrix{T}
+    struct BlockSparseMatrix{T,M,P,S,R,C} <: AbstractBlockMatrix{T}
 
 A concrete implementation of a block sparse matrix, which is a sparse matrix composed of
 smaller dense matrix blocks.
@@ -8,14 +8,17 @@ smaller dense matrix blocks.
 
   - `T`: The element type of the matrix.
   - `M`: The type of the matrix blocks.
-  - `P`: The integer type used for indexing.
+  - `P`: The integer type used for indexing. The integer types of `rowindices` and
+    `colindices` must promote to it; the convenience constructors use their promotion.
   - `S`: The type of the scheduler.
+  - `R`, `C`: The row and column index container types.
 
 # Fields
 
   - `blocks`: A vector of matrix blocks that comprise the block sparse matrix.
-  - `rowindices`: A vector where each element is a vector of row indices for the corresponding block.
-  - `colindices`: A vector where each element is a vector of column indices for the corresponding block.
+  - `rowindices`, `colindices`: `AbstractVector`s returning the global index set for each block.
+    Collections are retained without copying and may resolve shared index sets lazily.
+    Their indexing must be safe for concurrent reads and remain unchanged while the matrix is used.
   - `size`: A tuple representing the size of the block sparse matrix.
   - `colors`: A vector of colors, where each color is a vector of block indices that can be
     processed in parallel without race conditions.
@@ -23,14 +26,48 @@ smaller dense matrix blocks.
     vector of block indices that can be processed in parallel without race conditions.
   - `scheduler`: A scheduler that manages the parallel computation of matrix-vector products.
 """
-struct BlockSparseMatrix{T,M,P<:Integer,S} <: AbstractBlockMatrix{T}
+struct BlockSparseMatrix{T,M,P<:Integer,S,R,C} <: AbstractBlockMatrix{T}
     blocks::Vector{M}
-    rowindices::Vector{Vector{P}}
-    colindices::Vector{Vector{P}}
+    rowindices::R
+    colindices::C
     size::Tuple{Int,Int}
     colors::Vector{Vector{Int}}
     transposecolors::Vector{Vector{Int}}
     scheduler::S
+end
+
+# Both public constructors validate their input through this function. The struct's
+# default constructor `BlockSparseMatrix{T,M,P,S,R,C}(...)` is internal and does not.
+function _validateblocksparse(
+    ::Type{P}, blocks, rowindices, colindices, (rows, cols); checkbounds::Bool=true
+) where {P}
+    _checkindextype(P, rowindices, colindices)
+    _checkcount(blocks, rowindices, colindices)
+    if checkbounds
+        _checkindices(rowindices, rows)
+        _checkindices(colindices, cols)
+    end
+    return nothing
+end
+
+# Preserve the constructor with the original four explicit type parameters.
+# Index containers whose integer type does not fit into `P` are converted to `P`.
+function BlockSparseMatrix{T,M,P,S}(
+    blocks,
+    rowindices,
+    colindices,
+    size,
+    colors,
+    transposecolors,
+    scheduler;
+    checkbounds::Bool=true,
+) where {T,M,P,S}
+    rowindices = _indexsets(rowindices, P)
+    colindices = _indexsets(colindices, P)
+    _validateblocksparse(P, blocks, rowindices, colindices, size; checkbounds)
+    return BlockSparseMatrix{T,M,P,S,typeof(rowindices),typeof(colindices)}(
+        blocks, rowindices, colindices, size, colors, transposecolors, scheduler
+    )
 end
 
 """
@@ -41,6 +78,7 @@ end
         size::Tuple{Int,Int};
         coloringalgorithm=coloringalgorithm,
         scheduler=SerialScheduler(),
+        checkbounds=true,
     )
 
 Constructs a new `BlockSparseMatrix` instance from the given blocks, their indices, and size.
@@ -48,12 +86,16 @@ Constructs a new `BlockSparseMatrix` instance from the given blocks, their indic
 # Arguments
 
   - `blocks`: A vector of matrices representing the blocks.
-  - `rowindices`: A vector where each element is a vector of row indices for the corresponding block.
-  - `colindices`: A vector where each element is a vector of column indices for the corresponding block.
+  - `rowindices`, `colindices`: `AbstractVector`s of integer index sets. They are retained
+    without copying when their element type is a concrete integer vector type (ordinary
+    vectors, ranges, and views); otherwise they are converted to `Vector{Vector{P}}`.
+    Every index must lie within `size`.
   - `size`: A tuple representing the size of the block sparse matrix.
   - `coloringalgorithm`: The algorithm from `GraphsColoring.jl` used to color the blocks for
     parallel computation. Defaults to `coloringalgorithm`.
   - `scheduler`: The scheduler used to manage parallel computation. Defaults to `SerialScheduler()`.
+  - `checkbounds`: Check index bounds during construction (default `true`). Set to `false`
+    only for indices already known to lie within `size`; all other validation remains enabled.
 
 # Returns
 
@@ -66,6 +108,7 @@ function BlockSparseMatrix(
     size::Tuple{Int,Int};
     coloringalgorithm=coloringalgorithm,
     scheduler=SerialScheduler(),
+    checkbounds::Bool=true,
 )
     return BlockSparseMatrix(
         blocks,
@@ -75,6 +118,7 @@ function BlockSparseMatrix(
         size[2];
         coloringalgorithm=coloringalgorithm,
         scheduler=scheduler,
+        checkbounds=checkbounds,
     )
 end
 
@@ -86,9 +130,17 @@ function BlockSparseMatrix(
     cols::Int;
     scheduler=SerialScheduler(),
     coloringalgorithm=coloringalgorithm,
+    checkbounds::Bool=true,
 )
+    rowindices = _indexsets(rowindices)
+    colindices = _indexsets(colindices)
+    P = _indextype(rowindices, colindices)
+    _validateblocksparse(P, blocks, rowindices, colindices, (rows, cols); checkbounds)
+
     # no coloring needed for single-threaded execution
-    colors, transposecolors = if isserial(scheduler)
+    colors, transposecolors = if isempty(blocks)
+        Vector{Vector{Int}}(), Vector{Vector{Int}}()
+    elseif isserial(scheduler)
         [eachindex(blocks)], [eachindex(blocks)]
     else
         colors =
@@ -101,8 +153,10 @@ function BlockSparseMatrix(
     return BlockSparseMatrix{
         eltype(eltype(typeof(blocks))),
         eltype(blocks),
-        eltype(eltype(rowindices)),
+        P,
         typeof(scheduler),
+        typeof(rowindices),
+        typeof(colindices),
     }(
         blocks, rowindices, colindices, (rows, cols), colors, transposecolors, scheduler
     )
@@ -228,7 +282,12 @@ function LinearMaps._unsafe_mul!(
     Z<:BlockSparseMatrix,
     M<:Union{Z,LinearMaps.AdjointMap{<:Any,Z},LinearMaps.TransposeMap{<:Any,Z}},
 }
-    y .*= β
+    if iszero(β)
+        fill!(y, zero(eltype(y)))
+    elseif !isone(β)
+        y .*= β
+    end
+    iszero(α) && return y
     for color in colors(A)
         @tasks for blockid in color
             @set scheduler = BlockSparseMatrices.scheduler(A)

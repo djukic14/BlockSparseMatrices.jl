@@ -56,6 +56,6 @@ function conflicts(blocks::ColorInfo)
     # return eachindex(indices), ConflictFunctor(_conflictindices), Base.OneTo(maxconflict)
 
     indices = blocks.conflictindices
-    maxconflict = maximum(maximum, indices)
+    maxconflict = maximum(i -> isempty(i) ? 0 : maximum(i), indices; init=0)
     return eachindex(indices), ConflictFunctor(indices), Base.OneTo(maxconflict)
 end

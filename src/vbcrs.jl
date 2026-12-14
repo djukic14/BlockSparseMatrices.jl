@@ -78,8 +78,8 @@ and stored in compressed row storage format.
 function VariableBlockCompressedRowStorage(
     matrices, rowindices, colindices, matrixsize; scheduler=SerialScheduler()
 )
-    M = typeof(matrices[1])
-    V = typeof(rowindices[1])
+    M = _entrytype(matrices)
+    V = _entrytype(rowindices)
 
     perm = sortperm(1:length(matrices); by=i -> (rowindices[i], colindices[i]))
 
@@ -143,17 +143,23 @@ Converts a `BlockSparseMatrix` to `VariableBlockCompressedRowStorage` format.
 
 # Notes
 
-  - No sanity checks are performed on the input matrix. It is assumed that the blocks in the
-    `BlockSparseMatrix` have contiguous row and column indices.
+  - The index sets of every non-empty block must be contiguous, ascending ranges; otherwise
+    an `ArgumentError` is thrown. Blocks with an empty index set are skipped, and an empty
+    matrix converts to an empty `VariableBlockCompressedRowStorage`.
   - The conversion uses lazy functors to avoid unnecessary memory allocations during construction.
 """
 function VariableBlockCompressedRowStorage(
-    bsm::BlockSparseMatrix{T,M}; scheduler=bsm.scheduler
-) where {T,M}
+    bsm::BlockSparseMatrix{T,M,P}; scheduler=bsm.scheduler
+) where {T,M,P}
+    ids = Int[
+        k for
+        k in eachindex(bsm.blocks) if _isvbcrsblock(rowindices(bsm, k), colindices(bsm, k))
+    ]
+    isempty(ids) && return _emptyvbcrs(M, P, size(bsm), scheduler)
     return VariableBlockCompressedRowStorage(
-        _MatrixFunctor(bsm),
-        _RowIndexFunctor(bsm),
-        _ColIndexFunctor(bsm),
+        _Subset{M}(_MatrixFunctor(bsm), ids),
+        _Subset{P}(_RowIndexFunctor(bsm), ids),
+        _Subset{P}(_ColIndexFunctor(bsm), ids),
         size(bsm);
         scheduler=scheduler,
     )
@@ -180,8 +186,9 @@ and their transposes explicitly.
 
 # Notes
 
-  - No sanity checks are performed on the input matrix. It is assumed that the blocks in the
-    `SymmetricBlockMatrix` have contiguous row and column indices.
+  - The index sets of every non-empty block must be contiguous, ascending ranges; otherwise
+    an `ArgumentError` is thrown. Blocks with an empty index set are skipped, and an empty
+    matrix converts to an empty `VariableBlockCompressedRowStorage`.
   - The conversion expands the symmetric structure: diagonal blocks are included once, while
     off-diagonal blocks are included twice (once as-is and once transposed).
   - The conversion uses lazy functors to avoid unnecessary memory allocations during construction.
@@ -189,14 +196,59 @@ and their transposes explicitly.
 function VariableBlockCompressedRowStorage(
     sbm::SymmetricBlockMatrix{T,D,P,M}; scheduler=sbm.scheduler
 ) where {T,D,P,M}
+    # Block ids as numbered by the symmetric functors: diagonal blocks, then off-diagonal
+    # blocks, then their transposes.
+    ndiag, noffdiag = length(sbm.diagonals), length(sbm.offdiagonals)
+    ids = Int[k for k in 1:ndiag if _isvbcrsblock(sbm.diagonalindices[k])]
+    offdiagids = Int[
+        k for k in 1:noffdiag if _isvbcrsblock(sbm.rowindices[k], sbm.colindices[k])
+    ]
+    append!(ids, ndiag .+ offdiagids, ndiag + noffdiag .+ offdiagids)
+    # The block type does not depend on which blocks are skipped: D if the matrix has
+    # diagonal blocks, otherwise M.
+    B = ndiag > 0 ? D : M
+    isempty(ids) && return _emptyvbcrs(B, P, size(sbm), scheduler)
     return VariableBlockCompressedRowStorage(
-        _SymmetricMatrixFunctor(sbm),
-        _SymmetricRowIndexFunctor(sbm),
-        _SymmetricColIndexFunctor(sbm),
+        _Subset{B}(_SymmetricMatrixFunctor(sbm), ids),
+        _Subset{P}(_SymmetricRowIndexFunctor(sbm), ids),
+        _Subset{P}(_SymmetricColIndexFunctor(sbm), ids),
         size(sbm);
         scheduler=scheduler,
     )
 end
+
+# Element type eltype(M), as the generic constructor uses for a non-empty VBCRS.
+function _emptyvbcrs(M, P, matrixsize, scheduler)
+    return VariableBlockCompressedRowStorage{eltype(M),M,P,typeof(scheduler)}(
+        M[], P[1], P[], P[], matrixsize, scheduler
+    )
+end
+
+# Whether a block enters the VBCRS format. Blocks with an empty index set contribute
+# nothing and are skipped. VBCRS stores only the first row and column of each block, so
+# the index sets of all other blocks must be contiguous, ascending ranges.
+function _isvbcrsblock(indexsets...)
+    any(isempty, indexsets) && return false
+    all(i -> i == first(i):last(i), indexsets) ||
+        throw(ArgumentError("VBCRS conversion requires contiguous, ascending index sets"))
+    return true
+end
+
+# The entries `ids` of a lazy block functor, renumbered from 1 and converted to `E`, so
+# the VBCRS block and index types are the same whether or not blocks are skipped.
+struct _Subset{E,F}
+    f::F
+    ids::Vector{Int}
+end
+
+_Subset{E}(f::F, ids) where {E,F} = _Subset{E,F}(f, ids)
+Base.getindex(s::_Subset{E}, i::Int) where {E} = convert(E, s.f[s.ids[i]])
+Base.length(s::_Subset) = length(s.ids)
+
+# Block and index types of the generic constructor's inputs: the type of the first entry,
+# or for a `_Subset` the type the conversion chose, so the result does not depend on data.
+_entrytype(x) = typeof(x[1])
+_entrytype(::_Subset{E}) where {E} = E
 
 for (FunctorName, accessor, lengthfield) in [
     (:_MatrixFunctor, :(f.b.blocks[i]), :blocks),
