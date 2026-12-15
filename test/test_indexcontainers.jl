@@ -454,8 +454,8 @@ end
         @test VariableBlockCompressedRowStorage(D) * x ≈ D * x
         @test D * x ≈ Matrix(sparse(D)) * x
 
-        # The VBCRS block type is D for a matrix with diagonal blocks, even when they are
-        # all skipped, and whether or not any blocks remain.
+        # The VBCRS block type is the promotion of the diagonal and off-diagonal block types,
+        # even when blocks are skipped, and whether or not any blocks remain.
         sym(offrows) = SymmetricBlockMatrix(
             [zeros(0, 0)],
             [Int[]],
@@ -470,7 +470,7 @@ end
         @test eltype(VK.blocks) == Matrix{Float64}
         @test VK * x ≈ K * x
 
-        # The VBCRS element type is that of the blocks, whether or not blocks remain.
+        # The VBCRS element type is that of the matrix, whether or not blocks remain.
         csym(offrows) = SymmetricBlockMatrix{ComplexF64}(
             [ones(2, 2)], [1:2], [ones(length(offrows), 2)], [offrows], [3:4], (4, 4)
         )

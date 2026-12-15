@@ -210,3 +210,60 @@ end
     )
     @test greedy_matrix * [1.0, 2.0] ≈ [5.0, 2.0]
 end
+
+@testset "SymmetricBlockMatrix element type" begin
+    offdiagonal = fill(1.0im, 2, 2)
+    S = SymmetricBlockMatrix([ones(2, 2)], [1:2], [offdiagonal], [1:2], [3:4], (4, 4))
+    @test eltype(S) == ComplexF64
+    R = zeros(ComplexF64, 4, 4)
+    R[1:2, 1:2] .= 1
+    R[1:2, 3:4] .= offdiagonal
+    R[3:4, 1:2] .= transpose(offdiagonal)
+    @test S * ones(4) ≈ R * ones(4)
+
+    # Empty block collections do not widen the element type.
+    S2 = SymmetricBlockMatrix(
+        [ones(2, 2)], [1:2], Matrix{ComplexF64}[], Vector{Int}[], Vector{Int}[], (4, 4)
+    )
+    @test eltype(S2) == Float64
+    # Without any blocks, the declared block types are promoted.
+    S3 = SymmetricBlockMatrix(
+        Matrix{Float32}[],
+        Vector{Int}[],
+        Matrix{Float64}[],
+        Vector{Int}[],
+        Vector{Int}[],
+        (4, 4),
+    )
+    @test eltype(S3) == Float64
+
+    # Abstractly typed collections take the element type from their blocks.
+    S4 = SymmetricBlockMatrix(
+        [ones(2, 2)], [1:2], AbstractMatrix[ones(2, 2)], [1:2], [3:4], (4, 4)
+    )
+    @test eltype(S4) == Float64
+    @test S4 * ones(4) == [4.0, 4.0, 2.0, 2.0]
+    S5 = SymmetricBlockMatrix(
+        AbstractMatrix[ones(2, 2)],
+        [1:2],
+        AbstractMatrix[],
+        Vector{Int}[],
+        Vector{Int}[],
+        (4, 4),
+    )
+    @test eltype(S5) == Float64
+    @test_throws ArgumentError SymmetricBlockMatrix(
+        AbstractMatrix[],
+        Vector{Int}[],
+        AbstractMatrix[],
+        Vector{Int}[],
+        Vector{Int}[],
+        (4, 4),
+    )
+
+    # The element type is inferred for concretely typed blocks.
+    S6 = @inferred SymmetricBlockMatrix(
+        [ones(2, 2)], [1:2], [ones(2, 2)], [1:2], [3:4], (4, 4)
+    )
+    @test eltype(S6) == Float64
+end

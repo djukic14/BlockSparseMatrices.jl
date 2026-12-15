@@ -194,21 +194,7 @@ function SymmetricBlockMatrix(
     coloringalgorithm=coloringalgorithm,
     checkbounds::Bool=true,
 ) where {D,M}
-    T = if !isempty(diagonals)
-        eltype(D)
-    elseif !isempty(offdiagonals)
-        eltype(M)
-    elseif D <: AbstractMatrix
-        eltype(D)
-    elseif M <: AbstractMatrix
-        eltype(M)
-    else
-        throw(
-            ArgumentError(
-                "Specify the element type as SymmetricBlockMatrix{T} for an empty matrix with untyped blocks",
-            ),
-        )
-    end
+    T = _symmetriceltype(diagonals, offdiagonals)
     return SymmetricBlockMatrix{T}(
         diagonals,
         diagonalindices,
@@ -221,6 +207,29 @@ function SymmetricBlockMatrix(
         coloringalgorithm=coloringalgorithm,
         checkbounds=checkbounds,
     )
+end
+
+# The promotion of the element types of all non-empty block collections, so neither
+# diagonal nor off-diagonal entries are truncated. Without blocks, use the declared block
+# types. Plain branches keep this inferable if the declared element types are concrete.
+function _symmetriceltype(diagonals::Vector{D}, offdiagonals::Vector{M}) where {D,M}
+    if isempty(diagonals) && isempty(offdiagonals)
+        T = promote_type(_declaredeltype(D), _declaredeltype(M))
+        T === Union{} && throw(
+            ArgumentError(
+                "Specify the element type as SymmetricBlockMatrix{T} for an empty matrix with untyped blocks",
+            ),
+        )
+        return T
+    end
+    isempty(diagonals) && return _blockeltype(offdiagonals)
+    isempty(offdiagonals) && return _blockeltype(diagonals)
+    return promote_type(_blockeltype(diagonals), _blockeltype(offdiagonals))
+end
+
+# The element type of block type `B`, or `Union{}` if `B` does not specify one.
+function _declaredeltype(B)
+    return B <: AbstractMatrix && isconcretetype(eltype(B)) ? eltype(B) : Union{}
 end
 
 function _symmetricblockcolors(blocks, indices, scheduler, coloringalgorithm)

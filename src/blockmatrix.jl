@@ -151,7 +151,7 @@ function BlockSparseMatrix(
     end
 
     return BlockSparseMatrix{
-        eltype(eltype(typeof(blocks))),
+        _blockeltype(blocks),
         eltype(blocks),
         P,
         typeof(scheduler),

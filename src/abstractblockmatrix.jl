@@ -185,3 +185,15 @@ function _checkindices(indices, n)
     end
     return nothing
 end
+
+# The element type of a block collection: the declared one if it is concrete, otherwise
+# the promotion of the blocks' element types. An empty untyped collection keeps its
+# declared element type.
+function _blockeltype(blocks)
+    T = eltype(eltype(blocks))
+    return if isconcretetype(T) || isempty(blocks)
+        T
+    else
+        mapreduce(eltype, promote_type, blocks)
+    end
+end
