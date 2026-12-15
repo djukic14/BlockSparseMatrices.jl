@@ -78,8 +78,38 @@ and stored in compressed row storage format.
 function VariableBlockCompressedRowStorage(
     matrices, rowindices, colindices, matrixsize; scheduler=SerialScheduler()
 )
-    M = _entrytype(matrices)
-    V = _entrytype(rowindices)
+    length(matrices) == length(rowindices) == length(colindices) || throw(
+        ArgumentError(
+            "Got $(length(matrices)) blocks, $(length(rowindices)) row indices, and $(length(colindices)) column indices",
+        ),
+    )
+    M = _entrytype(matrices, AbstractMatrix)
+    V = _entrytype(rowindices, Int)
+    if length(matrices) == 0
+        isconcretetype(eltype(M)) || throw(
+            ArgumentError(
+                "Pass the blocks as a typed collection, e.g. Matrix{Float64}[], for an empty matrix",
+            ),
+        )
+        P = _isconcreteinteger(V) ? V : Int
+        return _vbcrs(
+            eltype(M), M, P, matrices, rowindices, colindices, matrixsize, scheduler
+        )
+    end
+    # Read the element type from a block: not every block type, e.g. a `LinearMap`, declares it.
+    T = eltype(matrices[1])
+    return _vbcrs(T, M, V, matrices, rowindices, colindices, matrixsize, scheduler)
+end
+
+# Builds a VBCRS with element type `T`, block type `M`, and index type `V`.
+function _vbcrs(
+    ::Type{T}, ::Type{M}, ::Type{V}, matrices, rowindices, colindices, matrixsize, scheduler
+) where {T,M,V}
+    if length(matrices) == 0
+        return VariableBlockCompressedRowStorage{T,M,V,typeof(scheduler)}(
+            M[], V[1], V[], V[], matrixsize, scheduler
+        )
+    end
 
     perm = sortperm(1:length(matrices); by=i -> (rowindices[i], colindices[i]))
 
@@ -116,7 +146,7 @@ function VariableBlockCompressedRowStorage(
     end
     rowptr[end] = length(matrices) + 1
 
-    return VariableBlockCompressedRowStorage{eltype(M),M,V,typeof(scheduler)}(
+    return VariableBlockCompressedRowStorage{T,M,V,typeof(scheduler)}(
         blocks, rowptr, cindices, rowindicesvec, matrixsize, scheduler
     )
 end
@@ -155,13 +185,15 @@ function VariableBlockCompressedRowStorage(
         k for
         k in eachindex(bsm.blocks) if _isvbcrsblock(rowindices(bsm, k), colindices(bsm, k))
     ]
-    isempty(ids) && return _emptyvbcrs(M, P, size(bsm), scheduler)
-    return VariableBlockCompressedRowStorage(
-        _Subset{M}(_MatrixFunctor(bsm), ids),
-        _Subset{P}(_RowIndexFunctor(bsm), ids),
-        _Subset{P}(_ColIndexFunctor(bsm), ids),
-        size(bsm);
-        scheduler=scheduler,
+    return _vbcrs(
+        T,
+        M,
+        P,
+        _Subset(_MatrixFunctor(bsm), ids),
+        _Subset(_RowIndexFunctor(bsm), ids),
+        _Subset(_ColIndexFunctor(bsm), ids),
+        size(bsm),
+        scheduler,
     )
 end
 
@@ -204,24 +236,35 @@ function VariableBlockCompressedRowStorage(
         k for k in 1:noffdiag if _isvbcrsblock(sbm.rowindices[k], sbm.colindices[k])
     ]
     append!(ids, ndiag .+ offdiagids, ndiag + noffdiag .+ offdiagids)
-    # The block type does not depend on which blocks are skipped: D if the matrix has
-    # diagonal blocks, otherwise M.
-    B = ndiag > 0 ? D : M
-    isempty(ids) && return _emptyvbcrs(B, P, size(sbm), scheduler)
-    return VariableBlockCompressedRowStorage(
-        _Subset{B}(_SymmetricMatrixFunctor(sbm), ids),
-        _Subset{P}(_SymmetricRowIndexFunctor(sbm), ids),
-        _Subset{P}(_SymmetricColIndexFunctor(sbm), ids),
-        size(sbm);
-        scheduler=scheduler,
+    # An empty block collection does not affect the block type.
+    B = if noffdiag == 0 && ndiag > 0
+        D
+    elseif ndiag == 0 && noffdiag > 0
+        _vbcrsblocktype(M, M)
+    else
+        _vbcrsblocktype(D, M)
+    end
+    return _vbcrs(
+        T,
+        B,
+        P,
+        _Subset(_SymmetricMatrixFunctor(sbm), ids),
+        _Subset(_SymmetricRowIndexFunctor(sbm), ids),
+        _Subset(_SymmetricColIndexFunctor(sbm), ids),
+        size(sbm),
+        scheduler,
     )
 end
 
-# Element type eltype(M), as the generic constructor uses for a non-empty VBCRS.
-function _emptyvbcrs(M, P, matrixsize, scheduler)
-    return VariableBlockCompressedRowStorage{eltype(M),M,P,typeof(scheduler)}(
-        M[], P[1], P[], P[], matrixsize, scheduler
-    )
+# A block type for diagonal blocks of type `D`, off-diagonal blocks of type `M`, and the
+# transposes of the latter. If `D` and `M` are both dense, or the same sparse type, all
+# blocks are converted to their promoted type. Otherwise, e.g. for low-rank blocks or sparse
+# blocks with different element types, the blocks are stored as they are and the block type
+# is a common supertype.
+function _vbcrsblocktype(D, M)
+    B = promote_type(D, M)
+    isconcretetype(B) && B <: Union{Matrix,SparseMatrixCSC} && return B
+    return typejoin(D, M, Base.promote_op(transpose, M))
 end
 
 # Whether a block enters the VBCRS format. Blocks with an empty index set contribute
@@ -234,26 +277,25 @@ function _isvbcrsblock(indexsets...)
     return true
 end
 
-# The entries `ids` of a lazy block functor, renumbered from 1 and converted to `E`, so
-# the VBCRS block and index types are the same whether or not blocks are skipped.
-struct _Subset{E,F}
+# The entries `ids` of a lazy block functor, renumbered from 1.
+struct _Subset{F}
     f::F
     ids::Vector{Int}
 end
 
-_Subset{E}(f::F, ids) where {E,F} = _Subset{E,F}(f, ids)
-Base.getindex(s::_Subset{E}, i::Int) where {E} = convert(E, s.f[s.ids[i]])
+Base.getindex(s::_Subset, i::Int) = s.f[s.ids[i]]
 Base.length(s::_Subset) = length(s.ids)
 
-# Block and index types of the generic constructor's inputs: the type of the first entry,
-# or for a `_Subset` the type the conversion chose, so the result does not depend on data.
-_entrytype(x) = typeof(x[1])
-_entrytype(::_Subset{E}) where {E} = E
+# Block and index types of the generic constructor's inputs: the type of the first entry.
+# Empty inputs use their element type if they have one, and `default` otherwise.
+_entrytype(x, default) = length(x) == 0 ? _emptyentrytype(x, default) : typeof(x[1])
+_emptyentrytype(x::AbstractVector, default) = eltype(x)
+_emptyentrytype(x, default) = default
 
-for (FunctorName, accessor, lengthfield) in [
-    (:_MatrixFunctor, :(f.b.blocks[i]), :blocks),
-    (:_RowIndexFunctor, :(first(rowindices(f.b, i))), :blocks),
-    (:_ColIndexFunctor, :(first(colindices(f.b, i))), :blocks),
+for (FunctorName, accessor) in [
+    (:_MatrixFunctor, :(f.b.blocks[i])),
+    (:_RowIndexFunctor, :(first(rowindices(f.b, i)))),
+    (:_ColIndexFunctor, :(first(colindices(f.b, i)))),
 ]
     @eval begin
         struct $FunctorName{B}
@@ -262,10 +304,6 @@ for (FunctorName, accessor, lengthfield) in [
 
         function Base.getindex(f::$FunctorName, i::Int)
             return $accessor
-        end
-
-        function Base.length(f::$FunctorName)
-            return length(f.b.$lengthfield)
         end
     end
 end
@@ -308,10 +346,6 @@ for (FunctorName, diag_accessor, offdiag_accessor, transpose_offdiag_accessor) i
                 return $transpose_offdiag_accessor
             end
         end
-
-        function Base.length(f::$FunctorName)
-            return length(f.b.diagonals) + 2 * length(f.b.offdiagonals)
-        end
     end
 end
 
@@ -322,7 +356,12 @@ function LinearMaps._unsafe_mul!(
     α::Number,
     β::Number,
 )
-    y .*= β
+    if iszero(β)
+        fill!(y, zero(eltype(y)))
+    elseif !isone(β)
+        y .*= β
+    end
+    iszero(α) && return y
 
     @tasks for browidx in 1:(length(A.rowptr) - 1)
         @set scheduler = BlockSparseMatrices.scheduler(A)
@@ -362,7 +401,12 @@ function _unsafe_mul_transpose!(
 }
     op = _block_op(M)
     lmap = A.lmap
-    y .*= β
+    if iszero(β)
+        fill!(y, zero(eltype(y)))
+    elseif !isone(β)
+        y .*= β
+    end
+    iszero(α) && return y
 
     for browidx in 1:(length(lmap.rowptr) - 1)
         for bidx in lmap.rowptr[browidx]:(lmap.rowptr[browidx + 1] - 1)
