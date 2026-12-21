@@ -83,22 +83,32 @@ function VariableBlockCompressedRowStorage(
             "Got $(length(matrices)) blocks, $(length(rowindices)) row indices, and $(length(colindices)) column indices",
         ),
     )
-    M = _entrytype(matrices, AbstractMatrix)
-    V = _entrytype(rowindices, Int)
-    if length(matrices) == 0
-        isconcretetype(eltype(M)) || throw(
+    # Block, element and index types as for a `BlockSparseMatrix`: from the declared
+    # container types where they are concrete, otherwise from all stored entries.
+    M = eltype(matrices)
+    T = if isempty(matrices)
+        E = M === Union{} ? Any : eltype(M)
+        isconcretetype(E) || throw(
             ArgumentError(
                 "Pass the blocks as a typed collection, e.g. Matrix{Float64}[], for an empty matrix",
             ),
         )
-        P = _isconcreteinteger(V) ? V : Int
-        return _vbcrs(
-            eltype(M), M, P, matrices, rowindices, colindices, matrixsize, scheduler
-        )
+        E
+    else
+        _blockeltype(matrices)
     end
-    # Read the element type from a block: not every block type, e.g. a `LinearMap`, declares it.
-    T = eltype(matrices[1])
+    V = promote_type(_startsindextype(rowindices), _startsindextype(colindices))
+    V === Union{} && (V = Int)  # no index values at all
     return _vbcrs(T, M, V, matrices, rowindices, colindices, matrixsize, scheduler)
+end
+
+# Concrete integer type of the block start indices `starts`: the container's element type
+# if it is a concrete integer type, otherwise the promotion of the stored values' types,
+# as `_setsindextype` does for index sets. `Union{}` if there are no values.
+function _startsindextype(starts)
+    S = eltype(starts)
+    _isconcreteinteger(S) && return S
+    return mapreduce(_valueindextype, promote_type, starts; init=Union{})
 end
 
 # Builds a VBCRS with element type `T`, block type `M`, and index type `V`.
@@ -285,12 +295,6 @@ end
 
 Base.getindex(s::_Subset, i::Int) = s.f[s.ids[i]]
 Base.length(s::_Subset) = length(s.ids)
-
-# Block and index types of the generic constructor's inputs: the type of the first entry.
-# Empty inputs use their element type if they have one, and `default` otherwise.
-_entrytype(x, default) = length(x) == 0 ? _emptyentrytype(x, default) : typeof(x[1])
-_emptyentrytype(x::AbstractVector, default) = eltype(x)
-_emptyentrytype(x, default) = default
 
 for (FunctorName, accessor) in [
     (:_MatrixFunctor, :(f.b.blocks[i])),

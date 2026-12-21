@@ -230,3 +230,35 @@ end
     @test VariableBlockCompressedRowStorage(Matrix{Float64}[], (), (), (3, 3)) isa
         VariableBlockCompressedRowStorage{Float64,Matrix{Float64},Int}
 end
+
+@testset "VariableBlockCompressedRowStorage types from all entries" begin
+    # Mixed block types: the block type is the declared one, as for a BlockSparseMatrix.
+    S = sparse([1.0 2.0; 0.0 3.0])
+    blocks = AbstractMatrix[ones(2, 2), S]
+    V = VariableBlockCompressedRowStorage(blocks, [1, 3], [3, 1], (4, 4))
+    A = BlockSparseMatrix(blocks, [1:2, 3:4], [3:4, 1:2], (4, 4))
+    @test V isa VariableBlockCompressedRowStorage{Float64,AbstractMatrix,Int}
+    @test eltype(V) == eltype(A)
+    x = rand(4)
+    for op in (identity, transpose, adjoint)
+        @test op(V) * x ≈ op(A) * x
+    end
+
+    # Mixed element types: promoted over all blocks, not taken from the first one.
+    C = AbstractMatrix[ones(2, 2), [im 0; 0 1.0]]
+    VC = VariableBlockCompressedRowStorage(C, [1, 3], [3, 1], (4, 4))
+    AC = BlockSparseMatrix(C, [1:2, 3:4], [3:4, 1:2], (4, 4))
+    @test eltype(VC) == eltype(AC) == ComplexF64
+    @test VC * x ≈ AC * x
+
+    # Mixed index types: promoted over all row and column indices.
+    VI = VariableBlockCompressedRowStorage(
+        [ones(2, 2), ones(2, 2)], Integer[Int32(1), 3], Int16[3, 1], (4, 4)
+    )
+    @test VI isa VariableBlockCompressedRowStorage{Float64,Matrix{Float64},Int}
+    VJ = VariableBlockCompressedRowStorage([ones(2, 2)], Int32[1], Int16[3], (4, 4))
+    @test VJ isa VariableBlockCompressedRowStorage{Float64,Matrix{Float64},Int32}
+    @test_throws ArgumentError VariableBlockCompressedRowStorage(
+        [ones(2, 2)], Any[1.0], [3], (4, 4)
+    )
+end
